@@ -1,0 +1,203 @@
+from burp import IBurpExtender, IProxyListener, ITab
+from javax.swing import JPanel, JCheckBox, JSpinner, SpinnerNumberModel, JLabel, JTextField, JButton, JTextArea, JScrollPane
+from java.awt import FlowLayout, BorderLayout, GridLayout
+from java.util import ArrayList
+import re
+
+class BurpExtender(IBurpExtender, IProxyListener, ITab):
+    def registerExtenderCallbacks(self, callbacks):
+        self._callbacks = callbacks
+        self._helpers = callbacks.getHelpers()
+        callbacks.registerProxyListener(self)
+        callbacks.setExtensionName("AutoChunker Enhanced")
+
+        # Default settings
+        self.chunk_size = 8
+        self.enabled = True
+        self.url_filter = ".*"  # Regex filter for URLs to chunk
+        self.processed_count = 0
+        self.error_count = 0
+
+        # Build UI
+        self._build_ui()
+        callbacks.addSuiteTab(self)
+
+        print("AutoChunker Enhanced loaded - Ready for chunked transfer encoding testing")
+
+    def _build_ui(self):
+        self._panel = JPanel(BorderLayout())
+        
+        # Controls panel
+        controls = JPanel(FlowLayout())
+        self._enabled_cb = JCheckBox("Enable Auto-Chunking", self.enabled)
+        self._chunk_spinner = JSpinner(SpinnerNumberModel(self.chunk_size, 1, 65536, 1))
+        self._filter_field = JTextField(self.url_filter, 25)
+        self._apply_btn = JButton("Apply Settings", actionPerformed=self._on_apply)
+        self._reset_btn = JButton("Reset Stats", actionPerformed=self._on_reset_stats)
+
+        controls.add(JLabel("Chunk Size (bytes):"))
+        controls.add(self._chunk_spinner)
+        controls.add(JLabel("URL Filter (regex):"))
+        controls.add(self._filter_field)
+        controls.add(self._enabled_cb)
+        controls.add(self._apply_btn)
+        controls.add(self._reset_btn)
+
+        # Status panel
+        status_panel = JPanel(GridLayout(3, 1))
+        self._status_label = JLabel("Status: Disabled")
+        self._stats_label = JLabel("Processed: 0 | Errors: 0")
+        self._current_filter_label = JLabel(f"Active Filter: {self.url_filter}")
+        
+        status_panel.add(self._status_label)
+        status_panel.add(self._stats_label)
+        status_panel.add(self._current_filter_label)
+
+        # Log area
+        self._log_area = JTextArea(10, 50)
+        self._log_area.setEditable(False)
+        log_scroll = JScrollPane(self._log_area)
+
+        self._panel.add(controls, BorderLayout.NORTH)
+        self._panel.add(status_panel, BorderLayout.CENTER)
+        self._panel.add(log_scroll, BorderLayout.SOUTH)
+        
+        self._update_status()
+
+    def getTabCaption(self):
+        return "AutoChunker"
+
+    def getUiComponent(self):
+        return self._panel
+
+    def _on_apply(self, event):
+        old_settings = (self.chunk_size, self.enabled, self.url_filter)
+        
+        self.chunk_size = int(self._chunk_spinner.getValue())
+        self.enabled = self._enabled_cb.isSelected()
+        new_filter = self._filter_field.getText().strip()
+        
+        # Validate regex
+        try:
+            re.compile(new_filter if new_filter else ".*")
+            self.url_filter = new_filter if new_filter else ".*"
+        except re.error as e:
+            self._log(f"Invalid regex pattern: {e}. Keeping previous filter.")
+            self._filter_field.setText(self.url_filter)
+            return
+        
+        self._update_status()
+        
+        if old_settings != (self.chunk_size, self.enabled, self.url_filter):
+            self._log(f"Settings updated - Enabled: {self.enabled}, Chunk Size: {self.chunk_size}, Filter: '{self.url_filter}'")
+
+    def _on_reset_stats(self, event):
+        self.processed_count = 0
+        self.error_count = 0
+        self._update_status()
+        self._log("Statistics reset")
+
+    def _update_status(self):
+        status = "Enabled" if self.enabled else "Disabled"
+        self._status_label.setText(f"Status: {status} (Chunk Size: {self.chunk_size})")
+        self._stats_label.setText(f"Processed: {self.processed_count} | Errors: {self.error_count}")
+        self._current_filter_label.setText(f"Active Filter: {self.url_filter}")
+
+    def _log(self, message):
+        import java.util.Date
+        timestamp = java.util.Date().toString()
+        log_entry = f"[{timestamp}] {message}\n"
+        self._log_area.append(log_entry)
+        self._log_area.setCaretPosition(self._log_area.getDocument().getLength())
+        print(f"[AutoChunker] {message}")
+
+    def processProxyMessage(self, messageIsRequest, message):
+        if not messageIsRequest or not self.enabled:
+            return
+
+        try:
+            msg_info = message.getMessageInfo()
+            req = msg_info.getRequest()
+            analyzed = self._helpers.analyzeRequest(req)
+            url = analyzed.getUrl().toString()
+
+            # Apply URL filter
+            if not re.search(self.url_filter, url):
+                return
+
+            headers = analyzed.getHeaders()
+            offset = analyzed.getBodyOffset()
+            
+            # Skip if no body, already chunked, or unsupported method
+            if offset >= len(req) or self._is_already_chunked(headers):
+                return
+
+            method = analyzed.getMethod().upper()
+            if method in ["GET", "HEAD", "DELETE", "OPTIONS", "TRACE"]:
+                return
+
+            body = req[offset:]
+            if not body or len(body) == 0:
+                return
+
+            # Create chunked version
+            chunked_body = self._create_chunked_body(body, self.chunk_size)
+            new_headers = self._update_headers_for_chunking(headers)
+            new_req = self._helpers.buildHttpMessage(new_headers, chunked_body)
+            msg_info.setRequest(new_req)
+            
+            self.processed_count += 1
+            self._update_status()
+            self._log(f"Chunked request to {url} (body size: {len(body)} -> {len(chunked_body)} bytes)")
+
+        except Exception as e:
+            self.error_count += 1
+            self._update_status()
+            self._log(f"Error processing request to {url if 'url' in locals() else 'unknown'}: {str(e)}")
+
+    def _is_already_chunked(self, headers):
+        """Check if request already uses chunked transfer encoding"""
+        for header in headers:
+            if header.lower().startswith("transfer-encoding:") and "chunked" in header.lower():
+                return True
+        return False
+
+    def _create_chunked_body(self, body, chunk_size):
+        """Convert body to HTTP chunked transfer encoding format"""
+        if not body:
+            return b"0\r\n\r\n"
+        
+        chunks = []
+        for i in range(0, len(body), chunk_size):
+            chunk_data = body[i:i+chunk_size]
+            chunk_size_hex = "{:X}".format(len(chunk_data))
+            chunks.append(chunk_size_hex.encode('ascii') + b"\r\n" + chunk_data + b"\r\n")
+        
+        # Add final chunk (0-length indicates end of message)
+        chunks.append(b"0\r\n\r\n")
+        return b"".join(chunks)
+
+    def _update_headers_for_chunking(self, headers):
+        """Remove Content-Length and ensure Transfer-Encoding: chunked"""
+        new_headers = ArrayList()
+        has_transfer_encoding = False
+        
+        for header in headers:
+            header_lower = header.lower()
+            
+            # Remove Content-Length (incompatible with chunked encoding)
+            if header_lower.startswith("content-length:"):
+                continue
+                
+            # Update existing Transfer-Encoding or add new one
+            if header_lower.startswith("transfer-encoding:"):
+                new_headers.add("Transfer-Encoding: chunked")
+                has_transfer_encoding = True
+            else:
+                new_headers.add(header)
+        
+        # Add Transfer-Encoding header if not present
+        if not has_transfer_encoding:
+            new_headers.add("Transfer-Encoding: chunked")
+            
+        return list(new_headers)
