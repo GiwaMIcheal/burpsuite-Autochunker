@@ -1,203 +1,372 @@
+# -*- coding: utf-8 -*-
 from burp import IBurpExtender, IProxyListener, ITab
-from javax.swing import JPanel, JCheckBox, JSpinner, SpinnerNumberModel, JLabel, JTextField, JButton, JTextArea, JScrollPane
-from java.awt import FlowLayout, BorderLayout, GridLayout
+from javax.swing import JPanel, JCheckBox, JSpinner, SpinnerNumberModel, JLabel, JTextField, JButton, JTextArea, JScrollPane, SwingUtilities
+from javax.swing.border import TitledBorder
+from java.awt import BorderLayout, FlowLayout, Color, Font
 from java.util import ArrayList
 import re
+import threading
 
 class BurpExtender(IBurpExtender, IProxyListener, ITab):
     def registerExtenderCallbacks(self, callbacks):
         self._callbacks = callbacks
         self._helpers = callbacks.getHelpers()
-        callbacks.registerProxyListener(self)
-        callbacks.setExtensionName("AutoChunker Enhanced")
-
-        # Default settings
+        
+        # Set extension name
+        callbacks.setExtensionName("AutoChunker Debug")
+        
+        # Initialize settings
         self.chunk_size = 8
         self.enabled = True
-        self.url_filter = ".*"  # Regex filter for URLs to chunk
+        self.url_filter = ".*"
         self.processed_count = 0
         self.error_count = 0
-
+        self.intercepted_count = 0
+        
         # Build UI
         self._build_ui()
+        
+        # Register listeners
+        callbacks.registerProxyListener(self)
         callbacks.addSuiteTab(self)
-
-        print("AutoChunker Enhanced loaded - Ready for chunked transfer encoding testing")
+        
+        # Log startup
+        self._log("AutoChunker Debug extension loaded and ready")
+        self._log("Initial settings: enabled=" + str(self.enabled) + ", chunk_size=" + str(self.chunk_size))
 
     def _build_ui(self):
+        # Main panel
         self._panel = JPanel(BorderLayout())
         
-        # Controls panel
+        # Top controls
         controls = JPanel(FlowLayout())
-        self._enabled_cb = JCheckBox("Enable Auto-Chunking", self.enabled)
-        self._chunk_spinner = JSpinner(SpinnerNumberModel(self.chunk_size, 1, 65536, 1))
-        self._filter_field = JTextField(self.url_filter, 25)
-        self._apply_btn = JButton("Apply Settings", actionPerformed=self._on_apply)
-        self._reset_btn = JButton("Reset Stats", actionPerformed=self._on_reset_stats)
-
-        controls.add(JLabel("Chunk Size (bytes):"))
-        controls.add(self._chunk_spinner)
-        controls.add(JLabel("URL Filter (regex):"))
-        controls.add(self._filter_field)
+        controls.setBorder(TitledBorder("Settings"))
+        
+        # Enable checkbox
+        self._enabled_cb = JCheckBox("Enable", self.enabled)
         controls.add(self._enabled_cb)
+        
+        # Chunk size
+        controls.add(JLabel("Chunk Size:"))
+        self._chunk_spinner = JSpinner(SpinnerNumberModel(self.chunk_size, 1, 1024, 1))
+        controls.add(self._chunk_spinner)
+        
+        # URL filter
+        controls.add(JLabel("URL Filter:"))
+        self._filter_field = JTextField(self.url_filter, 15)
+        controls.add(self._filter_field)
+        
+        # Apply button
+        self._apply_btn = JButton("Apply", actionPerformed=self._on_apply)
         controls.add(self._apply_btn)
+        
+        # Reset button
+        self._reset_btn = JButton("Reset", actionPerformed=self._on_reset)
         controls.add(self._reset_btn)
-
-        # Status panel
-        status_panel = JPanel(GridLayout(3, 1))
-        self._status_label = JLabel("Status: Disabled")
-        self._stats_label = JLabel("Processed: 0 | Errors: 0")
-        self._current_filter_label = JLabel(f"Active Filter: {self.url_filter}")
         
-        status_panel.add(self._status_label)
-        status_panel.add(self._stats_label)
-        status_panel.add(self._current_filter_label)
-
-        # Log area
-        self._log_area = JTextArea(10, 50)
-        self._log_area.setEditable(False)
-        log_scroll = JScrollPane(self._log_area)
-
         self._panel.add(controls, BorderLayout.NORTH)
-        self._panel.add(status_panel, BorderLayout.CENTER)
-        self._panel.add(log_scroll, BorderLayout.SOUTH)
         
+        # Status panel
+        status = JPanel(FlowLayout())
+        status.setBorder(TitledBorder("Status"))
+        
+        self._status_label = JLabel()
+        self._stats_label = JLabel()
+        
+        status.add(self._status_label)
+        status.add(self._stats_label)
+        
+        self._panel.add(status, BorderLayout.CENTER)
+        
+        # Log area
+        log_panel = JPanel(BorderLayout())
+        log_panel.setBorder(TitledBorder("Debug Log"))
+        
+        self._log_area = JTextArea(12, 60)
+        self._log_area.setEditable(False)
+        self._log_area.setFont(Font("Monospaced", Font.PLAIN, 11))
+        
+        scroll = JScrollPane(self._log_area)
+        log_panel.add(scroll, BorderLayout.CENTER)
+        
+        self._panel.add(log_panel, BorderLayout.SOUTH)
+        
+        # Update initial status
         self._update_status()
 
     def getTabCaption(self):
-        return "AutoChunker"
+        return "AutoChunker Debug"
 
     def getUiComponent(self):
         return self._panel
 
     def _on_apply(self, event):
-        old_settings = (self.chunk_size, self.enabled, self.url_filter)
-        
-        self.chunk_size = int(self._chunk_spinner.getValue())
-        self.enabled = self._enabled_cb.isSelected()
-        new_filter = self._filter_field.getText().strip()
-        
-        # Validate regex
         try:
-            re.compile(new_filter if new_filter else ".*")
-            self.url_filter = new_filter if new_filter else ".*"
-        except re.error as e:
-            self._log(f"Invalid regex pattern: {e}. Keeping previous filter.")
-            self._filter_field.setText(self.url_filter)
-            return
-        
-        self._update_status()
-        
-        if old_settings != (self.chunk_size, self.enabled, self.url_filter):
-            self._log(f"Settings updated - Enabled: {self.enabled}, Chunk Size: {self.chunk_size}, Filter: '{self.url_filter}'")
+            old_enabled = self.enabled
+            self.enabled = self._enabled_cb.isSelected()
+            self.chunk_size = int(self._chunk_spinner.getValue())
+            
+            new_filter = self._filter_field.getText().strip()
+            if not new_filter:
+                new_filter = ".*"
+            
+            # Test regex
+            re.compile(new_filter)
+            self.url_filter = new_filter
+            
+            self._update_status()
+            
+            status_change = ""
+            if old_enabled != self.enabled:
+                status_change = " - " + ("ENABLED" if self.enabled else "DISABLED")
+            
+            self._log("Settings applied" + status_change + " (chunk_size=" + str(self.chunk_size) + ", filter='" + self.url_filter + "')")
+            
+        except Exception as e:
+            self._log("ERROR applying settings: " + str(e))
 
-    def _on_reset_stats(self, event):
+    def _on_reset(self, event):
         self.processed_count = 0
         self.error_count = 0
+        self.intercepted_count = 0
         self._update_status()
-        self._log("Statistics reset")
+        self._log("All statistics reset")
 
     def _update_status(self):
-        status = "Enabled" if self.enabled else "Disabled"
-        self._status_label.setText(f"Status: {status} (Chunk Size: {self.chunk_size})")
-        self._stats_label.setText(f"Processed: {self.processed_count} | Errors: {self.error_count}")
-        self._current_filter_label.setText(f"Active Filter: {self.url_filter}")
+        if self.enabled:
+            self._status_label.setText("Status: ENABLED")
+            self._status_label.setForeground(Color(0, 128, 0))
+        else:
+            self._status_label.setText("Status: DISABLED") 
+            self._status_label.setForeground(Color(128, 0, 0))
+            
+        self._stats_label.setText("Intercepted: " + str(self.intercepted_count) + " | Processed: " + str(self.processed_count) + " | Errors: " + str(self.error_count) + " | Chunk: " + str(self.chunk_size) + "b")
 
     def _log(self, message):
-        import java.util.Date
-        timestamp = java.util.Date().toString()
-        log_entry = f"[{timestamp}] {message}\n"
-        self._log_area.append(log_entry)
-        self._log_area.setCaretPosition(self._log_area.getDocument().getLength())
-        print(f"[AutoChunker] {message}")
+        from java.util import Date
+        timestamp = Date().toString()
+        entry = "[" + timestamp + "] " + message + "\n"
+        
+        # Use SwingUtilities.invokeLater to update UI safely
+        def update_log():
+            self._log_area.append(entry)
+            self._log_area.setCaretPosition(self._log_area.getDocument().getLength())
+        
+        SwingUtilities.invokeLater(update_log)
+        print("[AutoChunker] " + message)
 
     def processProxyMessage(self, messageIsRequest, message):
-        if not messageIsRequest or not self.enabled:
-            return
+        """
+        Process proxy messages synchronously to ensure modifications are applied
+        """
+        # Process directly without threading to ensure modifications stick
+        self._process_message_safe(messageIsRequest, message)
 
+    def _process_message_safe(self, messageIsRequest, message):
+        """
+        Safely process the message with proper error handling
+        """
         try:
-            msg_info = message.getMessageInfo()
-            req = msg_info.getRequest()
-            analyzed = self._helpers.analyzeRequest(req)
-            url = analyzed.getUrl().toString()
-
+            self.intercepted_count += 1
+            
+            # Update status in UI thread
+            def update_ui():
+                self._update_status()
+            SwingUtilities.invokeLater(update_ui)
+            
+            # Only process requests
+            if not messageIsRequest:
+                self._log("DEBUG: Skipping response #" + str(self.intercepted_count))
+                return
+            
+            # Check if enabled
+            if not self.enabled:
+                self._log("DEBUG: Extension disabled, skipping request #" + str(self.intercepted_count))
+                return
+            
+            self._log("DEBUG: Processing request #" + str(self.intercepted_count))
+            
+            # Get request safely
+            messageInfo = message.getMessageInfo()
+            request_bytes = messageInfo.getRequest()
+            
+            if not request_bytes or len(request_bytes) == 0:
+                self._log("DEBUG: Empty request, skipping")
+                return
+            
+            self._log("DEBUG: Request length: " + str(len(request_bytes)))
+            
+            # Use Burp's helper to convert bytes to string
+            try:
+                request_str = self._helpers.bytesToString(request_bytes)
+            except Exception as e:
+                self._log("ERROR: Could not convert request to string: " + str(e))
+                return
+            
+            self._log("DEBUG: Request string length: " + str(len(request_str)))
+            
+            # Parse request manually
+            lines = request_str.split('\n')
+            if len(lines) < 1:
+                self._log("DEBUG: No lines in request")
+                return
+            
+            # Get first line (method, path, version)
+            first_line = lines[0].strip()
+            self._log("DEBUG: First line: " + first_line)
+            
+            parts = first_line.split(' ')
+            if len(parts) < 3:
+                self._log("DEBUG: Invalid request line format")
+                return
+            
+            method = parts[0]
+            path = parts[1]
+            
+            self._log("DEBUG: Method: " + method + ", Path: " + path)
+            
+            # Get host from headers
+            host = "unknown"
+            for line in lines[1:]:
+                if line.lower().startswith('host:'):
+                    host = line.split(':', 1)[1].strip()
+                    break
+            
+            url = "http://" + host + path
+            self._log("DEBUG: URL: " + url)
+            
             # Apply URL filter
             if not re.search(self.url_filter, url):
+                self._log("DEBUG: URL filter doesn't match, skipping")
                 return
-
-            headers = analyzed.getHeaders()
-            offset = analyzed.getBodyOffset()
             
-            # Skip if no body, already chunked, or unsupported method
-            if offset >= len(req) or self._is_already_chunked(headers):
+            # Find body separator
+            body_start = request_str.find('\r\n\r\n')
+            if body_start == -1:
+                body_start = request_str.find('\n\n')
+                if body_start == -1:
+                    self._log("DEBUG: No body separator found")
+                    return
+                body_start += 2
+            else:
+                body_start += 4
+            
+            if body_start >= len(request_str):
+                self._log("DEBUG: No body content")
                 return
-
-            method = analyzed.getMethod().upper()
-            if method in ["GET", "HEAD", "DELETE", "OPTIONS", "TRACE"]:
+            
+            body_str = request_str[body_start:]
+            self._log("DEBUG: Body length: " + str(len(body_str)))
+            
+            if not body_str.strip():
+                self._log("DEBUG: Empty body, skipping")
                 return
-
-            body = req[offset:]
-            if not body or len(body) == 0:
+            
+            # Check if already chunked
+            header_section = request_str[:body_start]
+            if "transfer-encoding:" in header_section.lower() and "chunked" in header_section.lower():
+                self._log("DEBUG: Already chunked, skipping")
                 return
-
-            # Create chunked version
-            chunked_body = self._create_chunked_body(body, self.chunk_size)
-            new_headers = self._update_headers_for_chunking(headers)
-            new_req = self._helpers.buildHttpMessage(new_headers, chunked_body)
-            msg_info.setRequest(new_req)
+            
+            # Create chunked body
+            chunked_body_str = self._create_chunked_body(body_str)
+            
+            # Update headers
+            new_headers = self._update_headers(header_section)
+            
+            # Build new request
+            complete_request_str = new_headers + '\r\n\r\n' + chunked_body_str
+            
+            # Log the new request for debugging (first 500 chars)
+            self._log("DEBUG: New request (first 500 chars):")
+            self._log(repr(complete_request_str[:500]))
+            
+            # Convert to bytes using Burp's method
+            try:
+                final_request = self._helpers.stringToBytes(complete_request_str)
+                messageInfo.setRequest(final_request)
+                self._log("DEBUG: Used Burp's stringToBytes method")
+                
+                # Verify what we just set
+                verification_request = messageInfo.getRequest()
+                verification_str = self._helpers.bytesToString(verification_request)
+                self._log("DEBUG: Verification - request contains Transfer-Encoding: " + 
+                         str("transfer-encoding: chunked" in verification_str.lower()))
+                
+            except Exception as e:
+                self._log("ERROR: Failed to convert string to bytes: " + str(e))
+                raise e
             
             self.processed_count += 1
-            self._update_status()
-            self._log(f"Chunked request to {url} (body size: {len(body)} -> {len(chunked_body)} bytes)")
-
+            
+            # Update UI in UI thread
+            def update_ui_final():
+                self._update_status()
+            SwingUtilities.invokeLater(update_ui_final)
+            
+            self._log("SUCCESS: Chunked " + url + " (body: " + str(len(body_str)) + " -> " + str(len(chunked_body_str)) + " bytes)")
+            
         except Exception as e:
             self.error_count += 1
-            self._update_status()
-            self._log(f"Error processing request to {url if 'url' in locals() else 'unknown'}: {str(e)}")
+            
+            # Update UI in UI thread
+            def update_ui_error():
+                self._update_status()
+            SwingUtilities.invokeLater(update_ui_error)
+            
+            self._log("ERROR: " + str(e))
+            import traceback
+            self._log("TRACEBACK: " + str(traceback.format_exc()))
 
-    def _is_already_chunked(self, headers):
-        """Check if request already uses chunked transfer encoding"""
-        for header in headers:
-            if header.lower().startswith("transfer-encoding:") and "chunked" in header.lower():
-                return True
-        return False
-
-    def _create_chunked_body(self, body, chunk_size):
-        """Convert body to HTTP chunked transfer encoding format"""
-        if not body:
-            return b"0\r\n\r\n"
+    def _create_chunked_body(self, body_str):
+        """Create chunked encoding from body string"""
+        if not body_str:
+            return "0\r\n\r\n"
         
         chunks = []
-        for i in range(0, len(body), chunk_size):
-            chunk_data = body[i:i+chunk_size]
-            chunk_size_hex = "{:X}".format(len(chunk_data))
-            chunks.append(chunk_size_hex.encode('ascii') + b"\r\n" + chunk_data + b"\r\n")
         
-        # Add final chunk (0-length indicates end of message)
-        chunks.append(b"0\r\n\r\n")
-        return b"".join(chunks)
+        # Process in chunks
+        for i in range(0, len(body_str), self.chunk_size):
+            chunk_data = body_str[i:i + self.chunk_size]
+            chunk_size_hex = format(len(chunk_data), 'X')
+            
+            # Add chunk: size in hex + CRLF + data + CRLF
+            chunks.append(chunk_size_hex + '\r\n' + chunk_data + '\r\n')
+        
+        # Add terminating chunk
+        chunks.append('0\r\n\r\n')
+        
+        return ''.join(chunks)
 
-    def _update_headers_for_chunking(self, headers):
-        """Remove Content-Length and ensure Transfer-Encoding: chunked"""
-        new_headers = ArrayList()
+    def _update_headers(self, header_section):
+        """Update headers for chunked encoding"""
+        lines = header_section.split('\n')
+        new_lines = []
         has_transfer_encoding = False
         
-        for header in headers:
-            header_lower = header.lower()
-            
-            # Remove Content-Length (incompatible with chunked encoding)
-            if header_lower.startswith("content-length:"):
+        for line in lines:
+            line = line.rstrip('\r')  # Remove carriage return but preserve the line
+            if not line.strip():
                 continue
                 
-            # Update existing Transfer-Encoding or add new one
-            if header_lower.startswith("transfer-encoding:"):
-                new_headers.add("Transfer-Encoding: chunked")
-                has_transfer_encoding = True
-            else:
-                new_headers.add(header)
-        
-        # Add Transfer-Encoding header if not present
-        if not has_transfer_encoding:
-            new_headers.add("Transfer-Encoding: chunked")
+            line_lower = line.lower()
             
-        return list(new_headers)
+            # Remove Content-Length
+            if line_lower.startswith('content-length:'):
+                self._log("DEBUG: Removing Content-Length: " + line)
+                continue
+            
+            # Update Transfer-Encoding
+            if line_lower.startswith('transfer-encoding:'):
+                new_lines.append('Transfer-Encoding: chunked')
+                has_transfer_encoding = True
+                self._log("DEBUG: Updated Transfer-Encoding")
+            else:
+                new_lines.append(line)
+        
+        # Add Transfer-Encoding if not present
+        if not has_transfer_encoding:
+            new_lines.append('Transfer-Encoding: chunked')
+            self._log("DEBUG: Added Transfer-Encoding: chunked")
+        
+        return '\r\n'.join(new_lines)
